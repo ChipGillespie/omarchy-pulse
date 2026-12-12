@@ -38,7 +38,7 @@ DEFERRED=$(printf '%s' "$SUMMARY_JSON" | python3 -c 'import json,sys; print("1" 
 if [[ "$DEFERRED" == "1" ]]; then
   omarchy-shell -q omarchy.system-update clear >/dev/null 2>&1 || true
 else
-  omarchy-update-status >/dev/null 2>&1 || true
+  omarchy-shell -q omarchy.system-update refresh >/dev/null 2>&1 || true
 fi
 
 if (( QUIET == 0 )); then

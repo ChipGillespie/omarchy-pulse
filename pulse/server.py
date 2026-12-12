@@ -6,6 +6,8 @@ import argparse
 import json
 import mimetypes
 import os
+import select
+import socket
 import threading
 import time
 from http import HTTPStatus
@@ -20,6 +22,19 @@ from .scanner import HISTORY_FILE, get_latest_or_scan, run_full_scan
 from .theme import get_theme_info, get_theme_mtime
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+MAX_POST_BYTES = 1024 * 1024
+
+
+class PulseHTTPServer(ThreadingHTTPServer):
+    """Threading HTTP server with fast socket reuse and daemon worker threads."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def create_server(host: str = "127.0.0.1", port: int = 18420) -> PulseHTTPServer:
+    """Create a configured PulseHTTPServer bound to the given host and port."""
+    return PulseHTTPServer((host, port), PulseRequestHandler)
 
 
 class ServerState:
@@ -94,8 +109,9 @@ class PulseRequestHandler(BaseHTTPRequestHandler):
     def _serve_static(self, rel_path: str) -> None:
         if not rel_path or rel_path == "/":
             rel_path = "index.html"
-        target = (STATIC_DIR / rel_path.lstrip("/")).resolve()
-        if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+        static_root = STATIC_DIR.resolve()
+        target = (static_root / rel_path.lstrip("/")).resolve()
+        if not target.is_relative_to(static_root) or not target.is_file():
             self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
             return
 
@@ -123,12 +139,19 @@ class PulseRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Connection", "keep-alive")
                 self.end_headers()
+                self.wfile.write(b": connected\n\n")
+                self.wfile.flush()
                 while True:
-                    for _ in range(4):
-                        with STATE.lock:
-                            if STATE.shutdown_requested_at is not None:
+                    # Poll socket readiness every 0.25s so client disconnects are detected immediately
+                    for _ in range(8):
+                        readable, _, _ = select.select([self.connection], [], [], 0.25)
+                        if readable:
+                            try:
+                                peek = self.connection.recv(1, socket.MSG_PEEK)
+                                if not peek:
+                                    return
+                            except OSError:
                                 return
-                        time.sleep(0.5)
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
                     STATE.record_heartbeat()
@@ -196,7 +219,15 @@ class PulseRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True})
             return
 
-        length = int(self.headers.get("Content-Length", "0") or 0)
+        raw_len = self.headers.get("Content-Length", "0") or "0"
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self.send_error(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
+            return
+        if length < 0 or length > MAX_POST_BYTES:
+            self.send_error(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
+            return
         raw_body = self.rfile.read(length) if length > 0 else b"{}"
         try:
             payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
@@ -242,15 +273,15 @@ def _watchdog_loop(server: ThreadingHTTPServer) -> None:
         with STATE.lock:
             if STATE.active_requests > 0:
                 continue
+            # While any SSE stream is actively open (including a second tab), keep serving
+            if STATE.sse_clients > 0:
+                continue
             # If window explicitly sent pagehide beacon, allow 1.5s grace for page reload
             if (
                 STATE.shutdown_requested_at is not None
                 and (now - STATE.shutdown_requested_at) > 1.5
             ):
                 break
-            # While an SSE stream is actively open, the window is still open
-            if STATE.sse_clients > 0:
-                continue
             # If SSE was connected and all SSE streams closed for > 3s, exit
             if STATE.sse_ever_connected and (now - STATE.last_heartbeat) > 3.0:
                 break
@@ -275,8 +306,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    ThreadingHTTPServer.allow_reuse_address = True
-    server = ThreadingHTTPServer((args.host, args.port), PulseRequestHandler)
+    server = create_server(args.host, args.port)
 
     if not args.no_watchdog:
         t = threading.Thread(target=_watchdog_loop, args=(server,), daemon=True)

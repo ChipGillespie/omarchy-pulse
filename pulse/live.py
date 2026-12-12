@@ -190,15 +190,34 @@ def get_fastfetch_profile(force_refresh: bool = False) -> dict[str, Any]:
 
     theme_info = get_theme_info()
     shell_name = Path(os.environ.get("SHELL", "/bin/bash")).name
-    terminal_name = _read_first_line(
-        Path.home() / ".config/omarchy/defaults/terminal", "Ghostty / Alacritty"
-    )
+    terminal_name = _read_first_line(Path.home() / ".config/omarchy/defaults/terminal", "")
+    if not terminal_name:
+        xdg_terms = Path.home() / ".config/xdg-terminals.list"
+        if xdg_terms.is_file():
+            try:
+                for ln in xdg_terms.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    ln = ln.strip()
+                    if ln and not ln.startswith(("#", "-", "+")):
+                        terminal_name = ln.removesuffix(".desktop").split(".")[-1].capitalize()
+                        break
+            except Exception:
+                pass
+    if not terminal_name:
+        terminal_name = "Ghostty / Alacritty"
+
+    if omarchy_ver:
+        if "omarchy" in os_pretty.lower():
+            os_label = f"{os_pretty} {omarchy_ver}" if omarchy_ver not in os_pretty else os_pretty
+        else:
+            os_label = f"{os_pretty} (Omarchy {omarchy_ver})"
+    else:
+        os_label = os_pretty
 
     profile = {
         "user_host": f"{pwd.getpwuid(os.getuid()).pw_name}@{socket.gethostname()}",
         "host_model": host_model,
         "bios": bios_ver,
-        "os": f"{os_pretty} (Omarchy {omarchy_ver})" if omarchy_ver else os_pretty,
+        "os": os_label,
         "kernel": os.uname().release,
         "wm": "Hyprland (Wayland)",
         "shell": shell_name,

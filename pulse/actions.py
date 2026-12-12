@@ -13,6 +13,7 @@ from typing import Any
 from .scanner import (
     HELPER_BIN,
     REPORT_FILE,
+    SAFE_USER_CACHE_NAMES,
     _run,
     helper_available,
     load_baseline,
@@ -90,7 +91,7 @@ def handle_action(action: str, payload: dict[str, Any]) -> dict[str, Any]:
             "package_count": 0,
         }
         save_baseline(baseline)
-        _run(["omarchy-update-status"], timeout=10)
+        _run(["omarchy-shell", "-q", "omarchy.system-update", "refresh"], timeout=5)
         return {
             "ok": True,
             "message": "Update deferral cleared.",
@@ -148,18 +149,21 @@ def handle_action(action: str, payload: dict[str, Any]) -> dict[str, Any]:
         }
 
     if action == "approve-services-baseline":
-        # Re-read current enabled services and approve all
+        # Re-read current enabled services and approve all; preserve prior scope entries if a bus query fails
+        existing = list(baseline.get("approved_enabled_services", []))
         enabled: list[str] = []
         for scope, cmd in [
             ("system", ["systemctl", "list-unit-files", "--type=service", "--state=enabled", "--no-legend"]),
             ("user", ["systemctl", "--user", "list-unit-files", "--type=service", "--state=enabled", "--no-legend"]),
         ]:
             rc, out, _ = _run(cmd, timeout=5)
-            if rc == 0 and out.strip():
+            if rc == 0:
                 for line in out.splitlines():
                     parts = line.split()
                     if parts:
                         enabled.append(f"{scope}:{parts[0]}")
+            else:
+                enabled.extend(s for s in existing if s.startswith(f"{scope}:"))
         baseline["approved_enabled_services"] = sorted(set(enabled))
         save_baseline(baseline)
         return {
@@ -180,7 +184,9 @@ def handle_action(action: str, payload: dict[str, Any]) -> dict[str, Any]:
                 "message": "Cleaned old Pacman package cache (kept last 2 versions).",
                 "report": run_full_scan(),
             }
-        _launch_floating_terminal("sudo paccache -rk2 && sudo paccache -ruk0")
+        _launch_floating_terminal(
+            f"sudo paccache -rk2 && sudo paccache -ruk0; {PROJECT_ROOT}/bin/omarchy-pulse-scan --quiet"
+        )
         return {
             "ok": True,
             "message": "Opened terminal to clean Pacman cache.",
@@ -199,7 +205,9 @@ def handle_action(action: str, payload: dict[str, Any]) -> dict[str, Any]:
                 "message": "Vacuumed systemd journal logs older than 14 days.",
                 "report": run_full_scan(),
             }
-        _launch_floating_terminal("sudo journalctl --vacuum-time=14d")
+        _launch_floating_terminal(
+            f"sudo journalctl --vacuum-time=14d; {PROJECT_ROOT}/bin/omarchy-pulse-scan --quiet"
+        )
         return {
             "ok": True,
             "message": "Opened terminal to vacuum systemd journal.",
@@ -212,7 +220,7 @@ def handle_action(action: str, payload: dict[str, Any]) -> dict[str, Any]:
             if c_dir.is_dir():
                 for child in c_dir.iterdir():
                     try:
-                        if child.is_dir():
+                        if child.is_dir() and not child.is_symlink():
                             shutil.rmtree(child)
                         else:
                             child.unlink()
@@ -225,24 +233,10 @@ def handle_action(action: str, payload: dict[str, Any]) -> dict[str, Any]:
         }
 
     if action == "clean-safe-user-cache":
-        safe_cache_names = {
-            "thumbnails",
-            "mesa_shader_cache",
-            "mesa_shader_cache_db",
-            "nvidia",
-            "pip",
-            "uv",
-            "go-build",
-            "npm",
-            "yarn",
-            "pnpm",
-            "yay",
-            "paru",
-        }
         cache_root = Path.home() / ".cache"
         cleaned_count = 0
         if cache_root.is_dir():
-            for name in safe_cache_names:
+            for name in SAFE_USER_CACHE_NAMES:
                 target_dir = cache_root / name
                 if target_dir.is_dir() and not target_dir.is_symlink():
                     try:
@@ -287,7 +281,9 @@ def handle_action(action: str, payload: dict[str, Any]) -> dict[str, Any]:
                     "message": "Cleared old systemd core dumps (/var/lib/systemd/coredump).",
                     "report": run_full_scan(),
                 }
-        _launch_floating_terminal("sudo rm -vf /var/lib/systemd/coredump/core.*")
+        _launch_floating_terminal(
+            f"sudo rm -vf /var/lib/systemd/coredump/core.*; {PROJECT_ROOT}/bin/omarchy-pulse-scan --quiet"
+        )
         return {
             "ok": True,
             "message": "Opened terminal to clear systemd core dumps.",
@@ -313,8 +309,10 @@ def handle_action(action: str, payload: dict[str, Any]) -> dict[str, Any]:
             }
         scan_info = clam_res["scan"]
         inf = scan_info.get("infected_count", 0)
+        scanned = scan_info.get("scanned_files")
+        scanned_txt = f" across {scanned} files" if scanned else ""
         msg = (
-            f"ClamAV scan clean: 0 threats found in {scan_info['duration_sec']}s."
+            f"ClamAV scan clean: 0 threats{scanned_txt} in {scan_info['duration_sec']}s."
             if inf == 0
             else f"WARNING: ClamAV detected {inf} infected file(s)!"
         )
@@ -364,7 +362,9 @@ def handle_action(action: str, payload: dict[str, Any]) -> dict[str, Any]:
         }
 
     if action == "remove-orphans":
-        _launch_floating_terminal("omarchy-update-orphan-pkgs")
+        _launch_floating_terminal(
+            f"omarchy-update-orphan-pkgs; {PROJECT_ROOT}/bin/omarchy-pulse-scan --quiet"
+        )
         return {
             "ok": True,
             "message": "Launched orphan package removal in floating terminal.",

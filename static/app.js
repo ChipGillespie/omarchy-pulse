@@ -211,9 +211,12 @@ function renderLiveMetrics(m) {
 }
 
 function esc(str) {
-  const div = document.createElement("div");
-  div.textContent = str == null ? "" : String(str);
-  return div.innerHTML;
+  return String(str == null ? "" : str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 async function postAction(action, payload = {}) {
@@ -242,7 +245,7 @@ function renderReport(r) {
   } else {
     helperBox.innerHTML = `
       <div style="margin-bottom:6px;color:var(--yellow)">● Unprivileged Mode (PIDs hidden for root sockets)</div>
-      <button class="btn btn-outline btn-sm btn-block" onclick="postAction('install-sudoers')">Authorize Root Helper</button>
+      <button class="btn btn-outline btn-sm btn-block" data-row-action="install-sudoers">Authorize Root Helper</button>
     `;
   }
 
@@ -414,9 +417,9 @@ function renderReport(r) {
       let actionBtn = `<span class="text-muted">Auto-Trusted</span>`;
       if (!l.auto_trusted) {
         if (l.approved) {
-          actionBtn = `<button class="btn btn-secondary btn-sm" onclick="postAction('unapprove-listener', {signature: '${esc(l.signature)}'})">Remove Approval</button>`;
+          actionBtn = `<button class="btn btn-secondary btn-sm" data-row-action="unapprove-listener" data-signature="${esc(l.signature)}">Remove Approval</button>`;
         } else {
-          actionBtn = `<button class="btn btn-outline btn-sm" onclick="postAction('approve-listener', {signature: '${esc(l.signature)}'})">Approve Baseline</button>`;
+          actionBtn = `<button class="btn btn-outline btn-sm" data-row-action="approve-listener" data-signature="${esc(l.signature)}">Approve Baseline</button>`;
         }
       }
 
@@ -466,8 +469,8 @@ function renderReport(r) {
           ? `<span class="pill">Muted (Known)</span>`
           : `<span class="pill pill-danger">Failed</span>`;
         const btn = u.muted
-          ? `<button class="btn btn-secondary btn-sm" onclick="postAction('unmute-unit', {unit: '${esc(u.unit)}'})">Unmute</button>`
-          : `<button class="btn btn-outline btn-sm" onclick="postAction('mute-unit', {unit: '${esc(u.unit)}'})">Mute Known Unit</button>`;
+          ? `<button class="btn btn-secondary btn-sm" data-row-action="unmute-unit" data-unit="${esc(u.unit)}">Unmute</button>`
+          : `<button class="btn btn-outline btn-sm" data-row-action="mute-unit" data-unit="${esc(u.unit)}">Mute Known Unit</button>`;
         return `
           <tr>
             <td><span class="pill">${esc(u.scope)}</span></td>
@@ -532,21 +535,25 @@ function renderReport(r) {
   const clamBanner = document.getElementById("th-clam-banner");
   if (clamBanner) {
     const clam = th.clamav || {};
+    const daemonLabel = clam.daemon_running
+      ? "Warning: clamav-daemon running in background"
+      : "Background daemon disabled (0 MB idle RAM)";
     if (!clam.installed) {
       clamBanner.className = "alert-box";
       clamBanner.innerHTML = `<strong>ClamAV Not Installed:</strong> Heuristic &amp; persistence checks are active. Install <code>clamav</code> for on-demand signature scans.`;
     } else if (!clam.last_scan) {
-      clamBanner.className = "alert-box ok-box";
-      clamBanner.innerHTML = `<strong>ClamAV On-Demand Engine Ready:</strong> Signatures updated <strong>${esc(clam.db_updated)}</strong> • Background daemon disabled (0 MB idle RAM) • Click <em>Run Deep ClamAV Scan</em> to scan user &amp; temp folders.`;
+      clamBanner.className = `alert-box ${clam.daemon_running ? "" : "ok-box"}`;
+      clamBanner.innerHTML = `<strong>ClamAV On-Demand Engine Ready:</strong> Signatures updated <strong>${esc(clam.db_updated)}</strong> • ${daemonLabel} • Click <em>Run Deep ClamAV Scan</em> to scan user &amp; temp folders.`;
     } else {
       const ls = clam.last_scan;
       const inf = Number(ls.infected_count || 0);
-      clamBanner.className = `alert-box ${inf === 0 ? "ok-box" : ""}`;
+      const scannedTxt = ls.scanned_files ? ` (${ls.scanned_files} files)` : "";
+      clamBanner.className = `alert-box ${inf === 0 && !clam.daemon_running ? "ok-box" : ""}`;
       clamBanner.innerHTML = `<strong>Last Deep Scan (${esc(ls.timestamp)}):</strong> ${
         inf === 0
-          ? `Clean — 0 infected files across ${(ls.targets || []).map(esc).join(", ")} (${ls.duration_sec}s)`
+          ? `Clean — 0 infected files${scannedTxt} across ${(ls.targets || []).map(esc).join(", ")} (${ls.duration_sec}s)`
           : `WARNING: ${inf} infected file(s) detected!`
-      } • Signatures: ${esc(clam.db_updated)}`;
+      } • Signatures: ${esc(clam.db_updated)} • ${daemonLabel}`;
     }
   }
 
@@ -875,7 +882,33 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   document.querySelectorAll("[data-action]").forEach((btn) => {
-    btn.addEventListener("click", () => postAction(btn.dataset.action));
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      const origText = btn.textContent;
+      btn.textContent = "Working...";
+      try {
+        await postAction(btn.dataset.action);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    });
+  });
+
+  // Safe delegated click handling for dynamically rendered action buttons
+  document.addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("[data-row-action]");
+    if (!btn || btn.disabled) return;
+    const action = btn.dataset.rowAction;
+    const payload = {};
+    if (btn.dataset.signature !== undefined) payload.signature = btn.dataset.signature;
+    if (btn.dataset.unit !== undefined) payload.unit = btn.dataset.unit;
+    btn.disabled = true;
+    try {
+      await postAction(action, payload);
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   loadInitialReport();

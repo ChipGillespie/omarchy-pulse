@@ -9,8 +9,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,23 @@ FIM_BASELINE_FILE = STATE_DIR / "fim_baseline.json"
 HISTORY_FILE = STATE_DIR / "history.jsonl"
 BASELINE_FILE = STATE_DIR / "baseline.json"
 HELPER_BIN = Path("/usr/local/libexec/omarchy-pulse-helper")
+
+SAFE_USER_CACHE_NAMES: frozenset[str] = frozenset(
+    {
+        "thumbnails",
+        "mesa_shader_cache",
+        "mesa_shader_cache_db",
+        "nvidia",
+        "pip",
+        "uv",
+        "go-build",
+        "npm",
+        "yarn",
+        "pnpm",
+        "yay",
+        "paru",
+    }
+)
 
 TAILSCALE_V4_NET = ipaddress.ip_network("100.64.0.0/10")
 TAILSCALE_V6_NET = ipaddress.ip_network("fd7a:115c:a1e0::/48")
@@ -169,10 +188,39 @@ def load_baseline() -> dict[str, Any]:
         return default_baseline
 
 
+def _atomic_write_json(path: Path, data: Any) -> None:
+    """Atomically write JSON to disk so live watchers (e.g. Quickshell FileView) never read partial files."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, indent=2)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _shorten_home(path_str: str, home_str: str | None = None) -> str:
+    """Shorten an absolute path under $HOME to ~/... without mangling sibling prefixes like /home/chip2."""
+    if home_str is None:
+        home_str = str(Path.home())
+    if path_str == home_str:
+        return "~"
+    if path_str.startswith(home_str + "/"):
+        return "~" + path_str[len(home_str) :]
+    return path_str
+
+
 def save_baseline(data: dict[str, Any]) -> None:
-    """Persist baseline configuration to disk."""
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    BASELINE_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    """Persist baseline configuration atomically to disk."""
+    _atomic_write_json(BASELINE_FILE, data)
 
 
 def _human_bytes(num_bytes: int | float) -> str:
@@ -297,10 +345,11 @@ def check_updates(baseline: dict[str, Any]) -> dict[str, Any]:
                     }
                 )
 
-    # 3. Check AUR updates via yay -Qua
+    # 3. Check AUR updates via yay -Qua or paru -Qua
     aur_updates: list[dict[str, Any]] = []
-    if shutil.which("yay"):
-        rc_aur, out_aur, _ = _run(["yay", "-Qua"], timeout=25)
+    aur_helper = "yay" if shutil.which("yay") else ("paru" if shutil.which("paru") else None)
+    if aur_helper:
+        rc_aur, out_aur, _ = _run([aur_helper, "-Qua"], timeout=25)
         if rc_aur == 0 and out_aur.strip():
             for line in out_aur.splitlines():
                 parts = line.strip().split()
@@ -327,7 +376,7 @@ def check_updates(baseline: dict[str, Any]) -> dict[str, Any]:
     is_deferred = False
     defer_remaining_human = ""
 
-    if total_count > 0 and until_epoch > now:
+    if (total_count > 0 or omarchy_updates) and until_epoch > now:
         # If deferred for a specific Omarchy version, check if a newer one arrived
         saved_target = defer_info.get("omarchy_target", "")
         if not (omarchy_target and saved_target and omarchy_target != saved_target):
@@ -381,7 +430,7 @@ def _classify_ip(addr_str: str, iface: str = "") -> tuple[str, bool]:
         if ip_obj.is_multicast:
             return "Multicast/mDNS", True
         if ip_obj.is_link_local or ip_obj.is_private:
-            return "Local LAN", True
+            return "Local LAN", False
         return "External / Public", False
     except ValueError:
         return "Unknown", False
@@ -732,24 +781,41 @@ def check_processes_and_daemons(
                     }
                 )
 
-    # 5. Recent coredumps (past 7 days)
+    # 5. Recent coredumps (past 7 days) using structured JSON output
     recent_crashes: list[dict[str, Any]] = []
     since_date = (dt.datetime.now() - dt.timedelta(days=7)).strftime("%Y-%m-%d")
     rc_cd, out_cd, _ = _run(
-        ["coredumpctl", "list", "--no-legend", "--since", since_date], timeout=5
+        ["coredumpctl", "list", "--no-legend", "--json=short", "--since", since_date], timeout=5
     )
     if rc_cd == 0 and out_cd.strip():
-        for line in out_cd.splitlines()[-10:]:
-            parts = line.split()
-            if len(parts) >= 10:
+        try:
+            entries = json.loads(out_cd)
+            for item in entries[-10:]:
+                ts_us = item.get("time")
+                if isinstance(ts_us, (int, float)) and ts_us > 0:
+                    time_str = dt.datetime.fromtimestamp(ts_us / 1_000_000).strftime(
+                        "%a %Y-%m-%d %H:%M:%S"
+                    )
+                else:
+                    time_str = str(ts_us or "")
+                sig_raw = item.get("sig")
+                if isinstance(sig_raw, int):
+                    try:
+                        sig_str = signal.Signals(sig_raw).name
+                    except ValueError:
+                        sig_str = f"SIG{sig_raw}"
+                else:
+                    sig_str = str(sig_raw or "?")
                 recent_crashes.append(
                     {
-                        "time": f"{parts[0]} {parts[1]} {parts[2]}",
-                        "pid": parts[4],
-                        "signal": parts[7],
-                        "exe": parts[-2] if len(parts) >= 10 else parts[-1],
+                        "time": time_str,
+                        "pid": str(item.get("pid", "")),
+                        "signal": sig_str,
+                        "exe": str(item.get("exe", "unknown")),
                     }
                 )
+        except Exception:
+            pass
 
     # 6. Recent auth failures (past 7 days)
     auth_failures = 0
@@ -853,15 +919,14 @@ def collect_fim_snapshot() -> dict[str, dict[str, Any]]:
 
 
 def save_fim_baseline(records: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
-    """Save the current SHA-256 snapshot as the trusted FIM baseline."""
+    """Save the current SHA-256 snapshot atomically as the trusted FIM baseline."""
     if records is None:
         records = collect_fim_snapshot()
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
     payload = {
         "timestamp": dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"),
         "files": records,
     }
-    FIM_BASELINE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    _atomic_write_json(FIM_BASELINE_FILE, payload)
     return payload
 
 
@@ -897,7 +962,7 @@ def check_fim_baseline() -> dict[str, Any]:
 
     # Check modified or added files
     for path_str, cur_meta in current.items():
-        short_path = path_str.replace(home_str, "~")
+        short_path = _shorten_home(path_str, home_str)
         if path_str not in base_files:
             changes.append(
                 {
@@ -933,7 +998,7 @@ def check_fim_baseline() -> dict[str, Any]:
     # Check removed files
     for path_str, old_meta in base_files.items():
         if path_str not in current:
-            short_path = path_str.replace(home_str, "~")
+            short_path = _shorten_home(path_str, home_str)
             changes.append(
                 {
                     "path": short_path,
@@ -1262,6 +1327,11 @@ def check_malware_and_integrity(
         newest_mtime = max(f.stat().st_mtime for f in db_files)
         db_updated = dt.datetime.fromtimestamp(newest_mtime).strftime("%Y-%m-%d %H:%M")
 
+    clam_daemon_running = False
+    if clamav_installed:
+        rc_cdm, _, _ = _run(["systemctl", "is-active", "clamav-daemon.service"], timeout=3)
+        clam_daemon_running = rc_cdm == 0 or Path("/run/clamav/clamd.ctl").exists()
+
     last_clam_scan: dict[str, Any] | None = None
     if CLAMAV_REPORT_FILE.is_file():
         try:
@@ -1297,7 +1367,7 @@ def check_malware_and_integrity(
             "installed": clamav_installed,
             "db_ready": len(db_files) > 0,
             "db_updated": db_updated,
-            "daemon_running": False,
+            "daemon_running": clam_daemon_running,
             "last_scan": last_clam_scan,
         },
     }
@@ -1312,6 +1382,7 @@ def run_clamav_scan() -> dict[str, Any]:
         }
 
     home = Path.home()
+    home_str = str(home)
     targets = [
         str(p)
         for p in (
@@ -1336,7 +1407,6 @@ def run_clamav_scan() -> dict[str, Any]:
         "clamscan",
         "--recursive",
         "--infected",
-        "--no-summary",
         "--max-filesize=100M",
         "--max-scansize=250M",
         "--exclude-dir=^/tmp/systemd-private",
@@ -1350,20 +1420,36 @@ def run_clamav_scan() -> dict[str, Any]:
     infected_lines = [
         ln.strip() for ln in out.splitlines() if ln.strip().endswith("FOUND")
     ]
-    now_str = dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    scanned_files = 0
+    m_scanned = re.search(r"^Scanned files:\s*(\d+)", out, re.MULTILINE)
+    if m_scanned:
+        scanned_files = int(m_scanned.group(1))
 
+    fatal_err = (
+        rc == 124
+        or rc not in (0, 1, 2)
+        or (rc == 2 and (scanned_files == 0 or "libclamav error" in f"{out}\n{err}".lower()))
+    )
+    if fatal_err:
+        detail = (err or out or f"clamscan exited with code {rc}").strip().splitlines()[-1]
+        return {
+            "ok": False,
+            "message": f"ClamAV scan failed: {detail}",
+        }
+
+    now_str = dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
     scan_record = {
         "timestamp": now_str,
         "duration_sec": duration_sec,
-        "targets": [t.replace(str(home), "~") for t in targets],
+        "targets": [_shorten_home(t, home_str) for t in targets],
+        "scanned_files": scanned_files,
         "infected_count": len(infected_lines),
         "infected_files": infected_lines,
         "return_code": rc,
     }
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    CLAMAV_REPORT_FILE.write_text(json.dumps(scan_record, indent=2), encoding="utf-8")
+    _atomic_write_json(CLAMAV_REPORT_FILE, scan_record)
     return {
-        "ok": rc in (0, 1, 2) and rc != 124,
+        "ok": True,
         "scan": scan_record,
     }
 
@@ -1398,23 +1484,6 @@ def check_cleanup_and_storage(use_helper: bool) -> dict[str, Any]:
     # 3. User ~/.cache breakdown & safe-to-clean caches
     cache_root = home / ".cache"
     user_cache_total_bytes = _dir_size_bytes(cache_root)
-    safe_cache_names = {
-        "thumbnails",
-        "mesa_shader_cache",
-        "mesa_shader_cache_db",
-        "nvidia",
-        "pip",
-        "uv",
-        "go-build",
-        "npm",
-        "yarn",
-        "pnpm",
-        "fontconfig",
-        "yay",
-        "paru",
-        "wine",
-        "winetricks",
-    }
     user_cache_breakdown: list[dict[str, Any]] = []
     safe_user_cache_bytes = 0
     if cache_root.is_dir():
@@ -1425,7 +1494,7 @@ def check_cleanup_and_storage(use_helper: bool) -> dict[str, Any]:
                 sz = _dir_size_bytes(child)
                 if sz <= 0:
                     continue
-                is_safe = child.name in safe_cache_names
+                is_safe = child.name in SAFE_USER_CACHE_NAMES
                 if is_safe:
                     safe_user_cache_bytes += sz
                 user_cache_breakdown.append(
@@ -1638,7 +1707,7 @@ def compute_health_score(
     if storage["disk"]["percent"] >= 90:
         score -= 20
         findings.append(f"Root filesystem is {storage['disk']['percent']}% full.")
-    elif storage["disk"]["btrfs_errors"] > 0:
+    if storage["disk"]["btrfs_errors"] > 0:
         score -= 30
         findings.append("Btrfs device errors reported on root volume.")
 
@@ -1693,7 +1762,7 @@ def run_full_scan() -> dict[str, Any]:
         "storage": storage,
     }
 
-    REPORT_FILE.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    _atomic_write_json(REPORT_FILE, report)
 
     # Append compact entry to history.jsonl
     history_entry = {

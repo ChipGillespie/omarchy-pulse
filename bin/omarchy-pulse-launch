@@ -13,13 +13,24 @@ export PYTHONPATH="$PROJECT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 # Check if server is already listening on 127.0.0.1:18420
 if ! curl -fsS --max-time 1 "${URL}/api/heartbeat" >/dev/null 2>&1; then
   nohup python3 -m pulse.server --host "$HOST" --port "$PORT" </dev/null >/dev/null 2>&1 &
+  SERVER_PID=$!
   # Wait up to 3 seconds for socket readiness
+  READY=0
   for _ in {1..30}; do
     if curl -fsS --max-time 1 "${URL}/api/heartbeat" >/dev/null 2>&1; then
+      READY=1
       break
+    fi
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+      echo "omarchy-pulse-launch: local server exited unexpectedly" >&2
+      exit 1
     fi
     sleep 0.1
   done
+  if (( READY == 0 )); then
+    echo "omarchy-pulse-launch: timed out waiting for ${URL}" >&2
+    exit 1
+  fi
 fi
 
 exec omarchy-launch-webapp "$URL"
