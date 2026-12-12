@@ -6,6 +6,17 @@ let activeTab = "overview";
 let liveTimer = null;
 let livePaused = false;
 let liveSortBy = "cpu";
+let liveSortDir = "desc";
+const LIVE_DEFAULT_DIR = {
+  pid: "asc",
+  name: "asc",
+  user: "asc",
+  state: "asc",
+  threads: "desc",
+  cpu: "desc",
+  mem: "desc",
+  rss: "desc",
+};
 
 function showToast(msg) {
   const container = document.getElementById("toast-container");
@@ -40,7 +51,7 @@ function applyTheme(themeObj) {
   }
   const themeLbl = document.getElementById("sidebar-theme-label");
   if (themeLbl && themeObj.theme_name) {
-    themeLbl.textContent = `v1.1.1 • ${themeObj.theme_name}`;
+    themeLbl.textContent = `v1.2.0 • ${themeObj.theme_name}`;
   }
 }
 
@@ -66,10 +77,46 @@ function syncLivePolling() {
   }
 }
 
-async function fetchLiveMetrics() {
-  if (activeTab !== "live" || livePaused) return;
+function updateLiveSortIndicators() {
+  document.querySelectorAll("#tab-live th.sortable").forEach((th) => {
+    const key = th.dataset.sortKey;
+    const isActive = key === liveSortBy;
+    th.classList.toggle("sort-active", isActive);
+    const arrow = th.querySelector(".sort-arrow");
+    if (arrow) {
+      arrow.textContent = isActive ? (liveSortDir === "asc" ? "▲" : "▼") : "";
+    }
+  });
+  const btnSortCpu = document.getElementById("btn-sort-cpu");
+  const btnSortMem = document.getElementById("btn-sort-mem");
+  if (btnSortCpu) {
+    btnSortCpu.className = `btn ${liveSortBy === "cpu" ? "btn-primary" : "btn-secondary"} btn-sm`;
+  }
+  if (btnSortMem) {
+    btnSortMem.className = `btn ${liveSortBy === "mem" || liveSortBy === "rss" ? "btn-primary" : "btn-secondary"} btn-sm`;
+  }
+}
+
+function setLiveSort(key, forceDir = null) {
+  if (forceDir) {
+    liveSortBy = key;
+    liveSortDir = forceDir;
+  } else if (liveSortBy === key) {
+    liveSortDir = liveSortDir === "desc" ? "asc" : "desc";
+  } else {
+    liveSortBy = key;
+    liveSortDir = LIVE_DEFAULT_DIR[key] || "desc";
+  }
+  updateLiveSortIndicators();
+  fetchLiveMetrics(true);
+}
+
+async function fetchLiveMetrics(allowWhenPaused = false) {
+  if (activeTab !== "live" || (livePaused && !allowWhenPaused)) return;
   try {
-    const res = await fetch(`/api/live?sort=${encodeURIComponent(liveSortBy)}`);
+    const res = await fetch(
+      `/api/live?sort=${encodeURIComponent(liveSortBy)}&dir=${encodeURIComponent(liveSortDir)}`
+    );
     const data = await res.json();
     renderLiveMetrics(data);
   } catch (_) {}
@@ -79,6 +126,64 @@ function barColorForPct(pct) {
   if (pct >= 85) return "var(--red)";
   if (pct >= 65) return "var(--yellow)";
   return "var(--green)";
+}
+
+function renderHistoryTrend(history) {
+  const chartEl = document.getElementById("ov-trend-chart");
+  const metaEl = document.getElementById("ov-trend-meta");
+  if (!chartEl || !metaEl) return;
+
+  const points = (Array.isArray(history) ? history : []).filter(
+    (h) => h && typeof h.score === "number"
+  );
+  if (points.length === 0) {
+    metaEl.textContent = "No scan history yet";
+    chartEl.innerHTML = `<span class="text-muted">Run audits to track score history over time.</span>`;
+    return;
+  }
+
+  const scores = points.map((p) => Math.max(0, Math.min(100, p.score)));
+  const minS = Math.min(...scores);
+  const avgS = Math.round(scores.reduce((a, b) => a + b, 0) / scores.length);
+  const lastS = scores[scores.length - 1];
+  metaEl.textContent = `${points.length} scans • Min ${minS} • Avg ${avgS} • Latest ${lastS}`;
+
+  const W = 320;
+  const H = 60;
+  const padX = 8;
+  const padY = 8;
+  const innerW = W - padX * 2;
+  const innerH = H - padY * 2;
+
+  const coords = points.map((p, idx) => {
+    const x = points.length === 1 ? W / 2 : padX + (idx / (points.length - 1)) * innerW;
+    const y = padY + (1 - Math.max(0, Math.min(100, p.score)) / 100) * innerH;
+    return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)), p };
+  });
+
+  const linePts = coords.map((c) => `${c.x},${c.y}`).join(" ");
+  const areaPts =
+    coords.length >= 2
+      ? `${coords[0].x},${H - padY} ${linePts} ${coords[coords.length - 1].x},${H - padY}`
+      : "";
+
+  const dots = coords
+    .map((c) => {
+      const col = c.p.score >= 90 ? "var(--green)" : c.p.score >= 75 ? "var(--yellow)" : "var(--red)";
+      const ts = String(c.p.timestamp || "").replace("T", " ").slice(0, 16);
+      const tip = `${ts} — Score ${c.p.score}/100 (Disk ${c.p.disk_pct ?? "?"}%, Alerts ${c.p.threat_alerts ?? 0})`;
+      return `<circle cx="${c.x}" cy="${c.y}" r="3.2" fill="${col}"><title>${esc(tip)}</title></circle>`;
+    })
+    .join("");
+
+  chartEl.innerHTML = `
+    <svg class="trend-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-label="Health score history">
+      <line x1="${padX}" y1="${padY}" x2="${W - padX}" y2="${padY}" stroke="var(--surface)" stroke-dasharray="3,3" stroke-width="1" />
+      <line x1="${padX}" y1="${H - padY}" x2="${W - padX}" y2="${H - padY}" stroke="var(--surface)" stroke-width="1" />
+      ${areaPts ? `<polygon points="${areaPts}" fill="var(--accent)" fill-opacity="0.14" />` : ""}
+      ${coords.length >= 2 ? `<polyline points="${linePts}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />` : ""}
+      ${dots}
+    </svg>`;
 }
 
 function renderFastfetch(ff, r) {
@@ -538,22 +643,27 @@ function renderReport(r) {
     const daemonLabel = clam.daemon_running
       ? "Warning: clamav-daemon running in background"
       : "Background daemon disabled (0 MB idle RAM)";
+    const staleTag = clam.db_stale
+      ? (clam.db_age_days != null
+          ? ` (${clam.db_age_days}d old — update recommended)`
+          : " (not initialized — update recommended)")
+      : "";
     if (!clam.installed) {
       clamBanner.className = "alert-box";
       clamBanner.innerHTML = `<strong>ClamAV Not Installed:</strong> Heuristic &amp; persistence checks are active. Install <code>clamav</code> for on-demand signature scans.`;
     } else if (!clam.last_scan) {
-      clamBanner.className = `alert-box ${clam.daemon_running ? "" : "ok-box"}`;
-      clamBanner.innerHTML = `<strong>ClamAV On-Demand Engine Ready:</strong> Signatures updated <strong>${esc(clam.db_updated)}</strong> • ${daemonLabel} • Click <em>Run Deep ClamAV Scan</em> to scan user &amp; temp folders.`;
+      clamBanner.className = `alert-box ${clam.daemon_running || clam.db_stale ? "" : "ok-box"}`;
+      clamBanner.innerHTML = `<strong>ClamAV On-Demand Engine Ready:</strong> Signatures updated <strong>${esc(clam.db_updated)}${esc(staleTag)}</strong> • ${daemonLabel} • Click <em>Run Deep ClamAV Scan</em> to scan user &amp; temp folders.`;
     } else {
       const ls = clam.last_scan;
       const inf = Number(ls.infected_count || 0);
       const scannedTxt = ls.scanned_files ? ` (${ls.scanned_files} files)` : "";
-      clamBanner.className = `alert-box ${inf === 0 && !clam.daemon_running ? "ok-box" : ""}`;
+      clamBanner.className = `alert-box ${inf === 0 && !clam.daemon_running && !clam.db_stale ? "ok-box" : ""}`;
       clamBanner.innerHTML = `<strong>Last Deep Scan (${esc(ls.timestamp)}):</strong> ${
         inf === 0
           ? `Clean — 0 infected files${scannedTxt} across ${(ls.targets || []).map(esc).join(", ")} (${ls.duration_sec}s)`
           : `WARNING: ${inf} infected file(s) detected!`
-      } • Signatures: ${esc(clam.db_updated)} • ${daemonLabel}`;
+      } • Signatures: ${esc(clam.db_updated)}${esc(staleTag)} • ${daemonLabel}`;
     }
   }
 
@@ -683,10 +793,67 @@ function renderReport(r) {
   }
 
   // TAB 5: STORAGE & CACHE
+  const smart = st.smart || {};
+  const smartPill = document.getElementById("st-smart-pill");
+  if (smartPill) {
+    if (smart.available) {
+      const ok = smart.passed !== false && (smart.wear_pct == null || smart.wear_pct < 90) && (smart.temp_c == null || smart.temp_c < 70);
+      smartPill.textContent = smart.status || "OK";
+      smartPill.className = `pill ${smart.passed === false ? "pill-danger" : ok ? "pill-ok" : "pill-warn"}`;
+      const parts = [];
+      if (smart.wear_pct != null) parts.push(`${smart.wear_pct}% Wear`);
+      if (smart.temp_c != null) parts.push(`${smart.temp_c}°C`);
+      document.getElementById("st-smart-val").textContent = parts.length ? parts.join(" • ") : smart.status;
+      const meta = [smart.model, smart.device];
+      if (smart.power_on_hours != null) meta.push(`${smart.power_on_hours}h power-on`);
+      if (smart.media_errors > 0) meta.push(`${smart.media_errors} media err`);
+      document.getElementById("st-smart-sub").textContent = meta.filter(Boolean).join(" • ");
+    } else {
+      smartPill.textContent = smart.status || "Unavailable";
+      smartPill.className = "pill pill-warn";
+      document.getElementById("st-smart-val").textContent = smart.model || "Primary Disk";
+      document.getElementById("st-smart-sub").textContent = smart.hint || "SMART data unavailable";
+    }
+  }
+
+  const boot = st.boot_disk || {};
+  const bootPill = document.getElementById("st-boot-pill");
+  if (bootPill) {
+    if (boot.total_bytes > 0) {
+      const bp = Number(boot.percent || 0);
+      bootPill.textContent = bp >= 85 ? "Low Space" : "Healthy";
+      bootPill.className = `pill ${bp >= 85 ? "pill-danger" : bp >= 70 ? "pill-warn" : "pill-ok"}`;
+      document.getElementById("st-boot-val").textContent = `${bp}% Used`;
+      document.getElementById("st-boot-sub").textContent = `${boot.used_human} / ${boot.total_human} (${boot.free_human} free)`;
+    } else {
+      bootPill.textContent = "N/A";
+      bootPill.className = "pill";
+      document.getElementById("st-boot-val").textContent = "Unmounted";
+      document.getElementById("st-boot-sub").textContent = "/boot partition not mounted";
+    }
+  }
+
+  const snaps = st.snapshots || {};
+  const snapPill = document.getElementById("st-snap-pill");
+  if (snapPill) {
+    snapPill.textContent = snaps.limine_sync_installed ? "Limine Sync" : (snaps.available ? "Snapper" : "Info");
+    snapPill.className = `pill ${snaps.available ? "pill-ok" : ""}`;
+    document.getElementById("st-snap-val").textContent = snaps.available
+      ? `${snaps.count} Snapshot(s)`
+      : (snaps.status || "Unavailable");
+    document.getElementById("st-snap-sub").textContent = snaps.latest_date
+      ? `Latest: ${snaps.latest_date}${snaps.latest_desc ? ` (${snaps.latest_desc})` : ""}`
+      : (snaps.available ? "No snapshots recorded yet" : "Re-run omarchy-pulse-setup-sudoers to list snapshots");
+  }
+
   document.getElementById("st-reclaim-pill").textContent =
     `${st.cleanup.reclaimable_total_human} Reclaimable`;
   document.getElementById("st-paccache-sub").textContent =
     `Total: ${st.cleanup.paccache_total_human} (${st.cleanup.paccache_reclaim_human} reclaimable)`;
+  const miseSub = document.getElementById("st-mise-sub");
+  if (miseSub) {
+    miseSub.textContent = `Reclaimable: ${st.cleanup.mise_cache_human || "0 B"} (installed tools are kept)`;
+  }
   const safeCacheSub = document.getElementById("st-safecache-sub");
   if (safeCacheSub) {
     safeCacheSub.textContent = `Reclaimable: ${st.cleanup.safe_user_cache_human || "0 B"} (of ${st.cleanup.user_cache_total_human || "0 B"} total ~/.cache)`;
@@ -757,6 +924,7 @@ async function loadInitialReport() {
     if (data.theme) applyTheme(data.theme);
     if (data.report) renderReport(data.report);
     if (data.fastfetch) renderFastfetch(data.fastfetch, data.report);
+    if (data.history) renderHistoryTrend(data.history);
   } catch (err) {
     showToast(`Failed to load report: ${err}`);
   }
@@ -773,6 +941,7 @@ async function triggerFullScan() {
     if (data.theme) applyTheme(data.theme);
     if (data.report) renderReport(data.report);
     if (data.fastfetch) renderFastfetch(data.fastfetch, data.report);
+    if (data.history) renderHistoryTrend(data.history);
     showToast("Full system audit completed.");
   } catch (err) {
     showToast(`Scan failed: ${err}`);
@@ -804,18 +973,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const btnSortCpu = document.getElementById("btn-sort-cpu");
   const btnSortMem = document.getElementById("btn-sort-mem");
-  btnSortCpu.addEventListener("click", () => {
-    liveSortBy = "cpu";
-    btnSortCpu.className = "btn btn-primary btn-sm";
-    btnSortMem.className = "btn btn-secondary btn-sm";
-    fetchLiveMetrics();
+  btnSortCpu.addEventListener("click", () => setLiveSort("cpu", "desc"));
+  btnSortMem.addEventListener("click", () => setLiveSort("mem", "desc"));
+
+  document.querySelectorAll("#tab-live th.sortable").forEach((th) => {
+    th.addEventListener("click", () => {
+      if (th.dataset.sortKey) setLiveSort(th.dataset.sortKey);
+    });
   });
-  btnSortMem.addEventListener("click", () => {
-    liveSortBy = "mem";
-    btnSortMem.className = "btn btn-primary btn-sm";
-    btnSortCpu.className = "btn btn-secondary btn-sm";
-    fetchLiveMetrics();
-  });
+  updateLiveSortIndicators();
 
   document.getElementById("btn-run-scan").addEventListener("click", triggerFullScan);
 

@@ -254,9 +254,15 @@ def _read_cpu_stat() -> dict[str, tuple[int, int]]:
     return out
 
 
-def get_live_metrics(sort_by: str = "cpu") -> dict[str, Any]:
+VALID_SORT_KEYS = frozenset({"pid", "name", "user", "state", "threads", "cpu", "mem", "rss"})
+
+
+def get_live_metrics(sort_by: str = "cpu", sort_dir: str = "desc") -> dict[str, Any]:
     """Compute real-time CPU, GPU, RAM, Network, and Process utilization via /proc & /sys deltas."""
     global _prev_ts, _prev_cpu_times, _prev_proc_ticks, _prev_rc6_ms, _prev_net_bytes
+
+    norm_sort = sort_by if sort_by in VALID_SORT_KEYS else "cpu"
+    norm_dir = "asc" if sort_dir == "asc" else "desc"
 
     with _LOCK:
         now = time.monotonic()
@@ -343,7 +349,7 @@ def get_live_metrics(sort_by: str = "cpu") -> dict[str, Any]:
 
         # 5. Live Processes (true per-interval CPU% from /proc/[pid]/stat)
         procs, cur_ticks = _sample_processes(
-            dt_sec, mem_info["total_bytes"], sort_by=sort_by
+            dt_sec, mem_info["total_bytes"], sort_by=norm_sort, sort_dir=norm_dir
         )
         _prev_proc_ticks = cur_ticks
         _prev_ts = now
@@ -352,6 +358,8 @@ def get_live_metrics(sort_by: str = "cpu") -> dict[str, Any]:
 
         return {
             "timestamp": time.time(),
+            "sort_by": norm_sort,
+            "sort_dir": norm_dir,
             "cpu": {
                 "total_percent": total_cpu_pct,
                 "package_temp_c": pkg_temp_c,
@@ -497,7 +505,10 @@ def _snapshot_proc_ticks() -> dict[int, int]:
 
 
 def _sample_processes(
-    dt_sec: float, mem_total_bytes: int, sort_by: str = "cpu"
+    dt_sec: float,
+    mem_total_bytes: int,
+    sort_by: str = "cpu",
+    sort_dir: str = "desc",
 ) -> tuple[list[dict[str, Any]], dict[int, int]]:
     cur_ticks: dict[int, int] = {}
     procs: list[dict[str, Any]] = []
@@ -554,9 +565,17 @@ def _sample_processes(
         except Exception:
             continue
 
-    if sort_by == "mem":
-        procs.sort(key=lambda p: (p["rss_bytes"], p["cpu_pct"]), reverse=True)
-    else:
-        procs.sort(key=lambda p: (p["cpu_pct"], p["rss_bytes"]), reverse=True)
+    reverse = sort_dir != "asc"
+    key_funcs = {
+        "pid": lambda p: (p["pid"],),
+        "name": lambda p: (p["name"].lower(), p["pid"]),
+        "user": lambda p: (p["user"].lower(), -p["cpu_pct"], p["pid"]),
+        "state": lambda p: (p["state"], -p["cpu_pct"], p["pid"]),
+        "threads": lambda p: (p["threads"], p["cpu_pct"], p["rss_bytes"]),
+        "cpu": lambda p: (p["cpu_pct"], p["rss_bytes"], p["pid"]),
+        "mem": lambda p: (p["rss_bytes"], p["cpu_pct"], p["pid"]),
+        "rss": lambda p: (p["rss_bytes"], p["cpu_pct"], p["pid"]),
+    }
+    procs.sort(key=key_funcs.get(sort_by, key_funcs["cpu"]), reverse=reverse)
 
     return procs[:25], cur_ticks

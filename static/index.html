@@ -14,7 +14,7 @@
         <div class="brand-glyph">󰓦</div>
         <div>
           <div class="brand-title">System Health</div>
-          <div class="brand-sub" id="sidebar-theme-label">Omarchy Pulse v1.1.1</div>
+          <div class="brand-sub" id="sidebar-theme-label">Omarchy Pulse v1.2.0</div>
         </div>
       </div>
 
@@ -166,6 +166,14 @@
               </div>
               <div class="progress-track"><div id="ov-disk-bar" class="progress-fill"></div></div>
             </div>
+
+            <div class="trend-section">
+              <div class="progress-label">
+                <span><strong>Health Score Trend</strong></span>
+                <span class="text-muted" id="ov-trend-meta">--</span>
+              </div>
+              <div id="ov-trend-chart" class="trend-chart"></div>
+            </div>
           </div>
         </div>
       </section>
@@ -256,14 +264,14 @@
             <table>
               <thead>
                 <tr>
-                  <th>PID</th>
-                  <th>Process</th>
-                  <th>User</th>
-                  <th>State</th>
-                  <th>Threads</th>
-                  <th>CPU%</th>
-                  <th>MEM%</th>
-                  <th>RSS</th>
+                  <th class="sortable" data-sort-key="pid">PID <span class="sort-arrow"></span></th>
+                  <th class="sortable" data-sort-key="name">Process <span class="sort-arrow"></span></th>
+                  <th class="sortable" data-sort-key="user">User <span class="sort-arrow"></span></th>
+                  <th class="sortable" data-sort-key="state">State <span class="sort-arrow"></span></th>
+                  <th class="sortable" data-sort-key="threads">Threads <span class="sort-arrow"></span></th>
+                  <th class="sortable sort-active" data-sort-key="cpu">CPU% <span class="sort-arrow">▼</span></th>
+                  <th class="sortable" data-sort-key="mem">MEM% <span class="sort-arrow"></span></th>
+                  <th class="sortable" data-sort-key="rss">RSS <span class="sort-arrow"></span></th>
                 </tr>
               </thead>
               <tbody id="live-procs-body"></tbody>
@@ -585,6 +593,35 @@
 
       <!-- TAB 5: CACHE & STORAGE -->
       <section id="tab-storage" class="tab-panel">
+        <div class="grid-3">
+          <div class="panel-card">
+            <div class="metric-top">
+              <span class="metric-title">SSD / NVMe SMART Health</span>
+              <span id="st-smart-pill" class="pill">--</span>
+            </div>
+            <div class="metric-val" id="st-smart-val">--</div>
+            <div class="metric-sub" id="st-smart-sub">--</div>
+          </div>
+
+          <div class="panel-card">
+            <div class="metric-top">
+              <span class="metric-title">/boot Partition Space</span>
+              <span id="st-boot-pill" class="pill">--</span>
+            </div>
+            <div class="metric-val" id="st-boot-val">--</div>
+            <div class="metric-sub" id="st-boot-sub">--</div>
+          </div>
+
+          <div class="panel-card">
+            <div class="metric-top">
+              <span class="metric-title">Btrfs Snapshots (Snapper)</span>
+              <span id="st-snap-pill" class="pill">--</span>
+            </div>
+            <div class="metric-val" id="st-snap-val">--</div>
+            <div class="metric-sub" id="st-snap-sub">--</div>
+          </div>
+        </div>
+
         <div class="grid-2">
           <div class="panel-card">
             <div class="panel-header">
@@ -598,6 +635,14 @@
                   <div class="cleanup-sub" id="st-paccache-sub">--</div>
                 </div>
                 <button class="btn btn-secondary btn-sm" data-action="clean-paccache">Prune (Keep 2)</button>
+              </div>
+
+              <div class="cleanup-row">
+                <div>
+                  <div class="cleanup-title">mise Tool Download Cache (~/.cache/mise)</div>
+                  <div class="cleanup-sub" id="st-mise-sub">--</div>
+                </div>
+                <button class="btn btn-secondary btn-sm" data-action="clean-mise-cache">Clear mise Cache</button>
               </div>
 
               <div class="cleanup-row">

@@ -24,7 +24,9 @@ $TARGET_USER ALL=(root) NOPASSWD: $HELPER_DST status, \\
   $HELPER_DST vacuum-journal, \\
   $HELPER_DST clean-coredumps, \\
   $HELPER_DST freshclam-update, \\
-  $HELPER_DST pacnew-list
+  $HELPER_DST pacnew-list, \\
+  $HELPER_DST smart-health, \\
+  $HELPER_DST snapper-list
 EOF
 
 echo "Installing Omarchy Pulse root helper and validating sudoers rule..."

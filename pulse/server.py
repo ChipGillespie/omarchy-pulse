@@ -25,11 +25,35 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 MAX_POST_BYTES = 1024 * 1024
 
 
+def _current_code_mtime() -> int:
+    try:
+        return max(p.stat().st_mtime_ns for p in Path(__file__).resolve().parent.glob("*.py"))
+    except OSError:
+        return 0
+
+
+_BOOT_CODE_MTIME = _current_code_mtime()
+
+
 class PulseHTTPServer(ThreadingHTTPServer):
     """Threading HTTP server with fast socket reuse and daemon worker threads."""
 
     allow_reuse_address = True
     daemon_threads = True
+
+
+def _load_history(limit: int = 20) -> list[dict[str, Any]]:
+    """Read the most recent health score entries from history.jsonl."""
+    history: list[dict[str, Any]] = []
+    if HISTORY_FILE.is_file():
+        for line in HISTORY_FILE.read_text(encoding="utf-8", errors="ignore").splitlines()[-limit:]:
+            try:
+                item = json.loads(line)
+                if isinstance(item, dict):
+                    history.append(item)
+            except Exception:
+                pass
+    return history
 
 
 def create_server(host: str = "127.0.0.1", port: int = 18420) -> PulseHTTPServer:
@@ -163,7 +187,14 @@ class PulseRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/heartbeat":
             STATE.record_heartbeat()
-            self._send_json({"ok": True, "theme_mtime": get_theme_mtime()})
+            self._send_json(
+                {
+                    "ok": True,
+                    "pid": os.getpid(),
+                    "code_mtime": _BOOT_CODE_MTIME,
+                    "theme_mtime": get_theme_mtime(),
+                }
+            )
             return
 
         if path == "/api/theme":
@@ -175,7 +206,8 @@ class PulseRequestHandler(BaseHTTPRequestHandler):
             STATE.record_heartbeat()
             qs = parse_qs(parsed.query)
             sort_by = qs.get("sort", ["cpu"])[0]
-            self._send_json(get_live_metrics(sort_by=sort_by))
+            sort_dir = qs.get("dir", ["desc"])[0]
+            self._send_json(get_live_metrics(sort_by=sort_by, sort_dir=sort_dir))
             return
 
         if path == "/api/report":
@@ -183,19 +215,12 @@ class PulseRequestHandler(BaseHTTPRequestHandler):
             STATE.begin_work()
             try:
                 report = get_latest_or_scan()
-                history: list[Any] = []
-                if HISTORY_FILE.is_file():
-                    for line in HISTORY_FILE.read_text(encoding="utf-8").splitlines()[-12:]:
-                        try:
-                            history.append(json.loads(line))
-                        except Exception:
-                            pass
                 self._send_json(
                     {
                         "theme": get_theme_info(),
                         "fastfetch": get_fastfetch_profile(),
                         "report": report,
-                        "history": history,
+                        "history": _load_history(20),
                     }
                 )
             finally:
@@ -211,7 +236,14 @@ class PulseRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/heartbeat":
             STATE.record_heartbeat()
-            self._send_json({"ok": True, "theme_mtime": get_theme_mtime()})
+            self._send_json(
+                {
+                    "ok": True,
+                    "pid": os.getpid(),
+                    "code_mtime": _BOOT_CODE_MTIME,
+                    "theme_mtime": get_theme_mtime(),
+                }
+            )
             return
 
         if path == "/api/shutdown":
@@ -243,6 +275,7 @@ class PulseRequestHandler(BaseHTTPRequestHandler):
                     {
                         "ok": True,
                         "report": report,
+                        "history": _load_history(20),
                         "theme": get_theme_info(),
                         "fastfetch": get_fastfetch_profile(force_refresh=True),
                     }

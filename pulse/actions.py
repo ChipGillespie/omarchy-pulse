@@ -250,6 +250,33 @@ def handle_action(action: str, payload: dict[str, Any]) -> dict[str, Any]:
             "report": run_full_scan(),
         }
 
+    if action == "clean-mise-cache":
+        if shutil.which("mise"):
+            rc, out, err = _run(["mise", "cache", "clear"], timeout=60)
+            if rc != 0:
+                detail = (err or out or "mise cache clear failed").strip().splitlines()[-1]
+                return {
+                    "ok": False,
+                    "message": f"mise cache clear failed: {detail}",
+                    "report": run_full_scan(),
+                }
+        else:
+            mise_dir = Path.home() / ".cache/mise"
+            if mise_dir.is_dir() and not mise_dir.is_symlink():
+                for child in mise_dir.iterdir():
+                    try:
+                        if child.is_dir() and not child.is_symlink():
+                            shutil.rmtree(child)
+                        else:
+                            child.unlink()
+                    except Exception:
+                        pass
+        return {
+            "ok": True,
+            "message": "Cleared ~/.cache/mise download/build cache (installed tools untouched).",
+            "report": run_full_scan(),
+        }
+
     if action == "empty-trash":
         trash_dir = Path.home() / ".local/share/Trash"
         if trash_dir.is_dir():

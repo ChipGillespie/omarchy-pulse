@@ -10,8 +10,40 @@ URL="http://${HOST}:${PORT}"
 
 export PYTHONPATH="$PROJECT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
-# Check if server is already listening on 127.0.0.1:18420
-if ! curl -fsS --max-time 1 "${URL}/api/heartbeat" >/dev/null 2>&1; then
+# Check if server is already listening on 127.0.0.1:18420 (and restart if code updated on disk)
+NEED_START=0
+HB_JSON=$(curl -fsS --max-time 1 "${URL}/api/heartbeat" 2>/dev/null || true)
+if [[ -z "$HB_JSON" ]]; then
+  NEED_START=1
+else
+  STALE_INFO=$(python3 - "$PROJECT_DIR/pulse" "$HB_JSON" <<'PY'
+import json, pathlib, sys
+pulse_dir = pathlib.Path(sys.argv[1])
+try:
+    hb = json.loads(sys.argv[2])
+    disk_mtime = max(p.stat().st_mtime_ns for p in pulse_dir.glob("*.py"))
+    if int(hb.get("code_mtime", 0) or 0) != disk_mtime:
+        print(f"stale:{int(hb.get('pid', 0) or 0)}")
+except Exception:
+    pass
+PY
+  )
+  if [[ "$STALE_INFO" == stale:* ]]; then
+    STALE_PID="${STALE_INFO#stale:}"
+    if [[ "$STALE_PID" != "0" ]]; then
+      kill "$STALE_PID" 2>/dev/null || true
+    else
+      pkill -f "python3 -m pulse.server --host ${HOST} --port ${PORT}" 2>/dev/null || true
+    fi
+    for _ in {1..15}; do
+      curl -fsS --max-time 1 "${URL}/api/heartbeat" >/dev/null 2>&1 || break
+      sleep 0.1
+    done
+    NEED_START=1
+  fi
+fi
+
+if (( NEED_START == 1 )); then
   nohup python3 -m pulse.server --host "$HOST" --port "$PORT" </dev/null >/dev/null 2>&1 &
   SERVER_PID=$!
   # Wait up to 3 seconds for socket readiness

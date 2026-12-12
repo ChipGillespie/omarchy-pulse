@@ -56,6 +56,26 @@ case "$cmd" in
   pacnew-list)
     exec /usr/bin/find /etc \( -name '*.pacnew' -o -name '*.pacsave' \) -print 2>/dev/null
     ;;
+  smart-health)
+    if ! command -v smartctl >/dev/null 2>&1; then
+      echo "smartmontools not installed" >&2
+      exit 3
+    fi
+    dev=$(/usr/bin/lsblk -dn -o NAME,TYPE | /usr/bin/awk '$2=="disk" && $1 !~ /^zram/ {print "/dev/"$1; exit}')
+    if [[ -z "$dev" || ! -b "$dev" ]]; then
+      echo "no physical disk detected" >&2
+      exit 4
+    fi
+    # smartctl uses bitmask exit codes; emit JSON even when SMART reports warnings/failure
+    /usr/bin/smartctl -j -H -A "$dev" || true
+    ;;
+  snapper-list)
+    if ! command -v snapper >/dev/null 2>&1; then
+      echo "snapper not installed" >&2
+      exit 3
+    fi
+    exec /usr/bin/snapper --jsonout -c root list
+    ;;
   *)
     echo "omarchy-pulse-helper: invalid subcommand '$cmd'" >&2
     exit 2

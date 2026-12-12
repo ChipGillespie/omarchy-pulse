@@ -137,6 +137,32 @@ class TestActions(unittest.TestCase):
             self.assertNotIn("system:old.service", approved)
             self.assertIn("user:omarchy-pulse.timer", approved)
 
+    def test_clean_mise_cache_uses_mise_cli_or_fallback(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, timeout=15, env=None):
+            calls.append(cmd)
+            return 0, "", ""
+
+        with self._patch_state(), mock.patch.object(actions.shutil, "which", return_value="/usr/bin/mise"), mock.patch.object(
+            actions, "_run", side_effect=fake_run
+        ), mock.patch.object(actions, "run_full_scan", return_value={"ok": True}):
+            res = actions.handle_action("clean-mise-cache", {})
+        self.assertTrue(res["ok"])
+        self.assertIn(["mise", "cache", "clear"], calls)
+
+        # Fallback when mise binary isn't installed
+        fake_home = Path(self._tmp.name) / "home"
+        mise_cache = fake_home / ".cache/mise"
+        (mise_cache / "node").mkdir(parents=True)
+        (mise_cache / "node/archive.tar.gz").write_bytes(b"abc")
+        with self._patch_state(), mock.patch.object(actions.shutil, "which", return_value=None), mock.patch.object(
+            Path, "home", return_value=fake_home
+        ), mock.patch.object(actions, "run_full_scan", return_value={"ok": True}):
+            res2 = actions.handle_action("clean-mise-cache", {})
+        self.assertTrue(res2["ok"])
+        self.assertEqual(list(mise_cache.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

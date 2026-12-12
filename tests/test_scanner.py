@@ -382,6 +382,89 @@ class TestHealthScore(unittest.TestCase):
         self.assertIn("95.0% full", joined)
         self.assertIn("Btrfs device errors", joined)
 
+    def test_smart_boot_and_stale_clamav_penalties(self) -> None:
+        ov, up, net, dm, st, th = self._clean_inputs()
+        st["boot_disk"] = {"mounted": True, "percent": 91.2}
+        st["smart"] = {"available": True, "passed": False, "wear_pct": 92, "temp_c": 73}
+        th["clamav"] = {"installed": True, "db_stale": True, "db_age_days": 21, "last_scan": {"infected_count": 0}}
+        score, label, findings = scanner.compute_health_score(ov, up, net, dm, st, th)
+        # 100 - 3 (stale clamav) - 10 (/boot) - 35 (smart fail) - 15 (wear) - 10 (temp) = 27
+        self.assertEqual(score, 27)
+        self.assertEqual(label, "Action Required")
+        joined = " ".join(findings)
+        self.assertIn("21 days old", joined)
+        self.assertIn("/boot partition", joined)
+        self.assertIn("SMART overall health check FAILED", joined)
+        self.assertIn("92% life used", joined)
+        self.assertIn("73°C", joined)
+
+
+class TestSmartAndSnapshots(unittest.TestCase):
+    def test_parse_smartctl_nvme_json(self) -> None:
+        nvme_json = json.dumps(
+            {
+                "device": {"name": "/dev/nvme0n1"},
+                "model_name": "Samsung SSD 990 PRO",
+                "smart_status": {"passed": True},
+                "temperature": {"current": 41},
+                "power_on_time": {"hours": 850},
+                "nvme_smart_health_information_log": {
+                    "percentage_used": 4,
+                    "media_errors": 0,
+                },
+            }
+        )
+        parsed = scanner._parse_smartctl_json(nvme_json)
+        self.assertTrue(parsed["available"])
+        self.assertTrue(parsed["passed"])
+        self.assertEqual(parsed["model"], "Samsung SSD 990 PRO")
+        self.assertEqual(parsed["temp_c"], 41)
+        self.assertEqual(parsed["wear_pct"], 4)
+        self.assertEqual(parsed["power_on_hours"], 850)
+        self.assertEqual(parsed["media_errors"], 0)
+
+    def test_parse_smartctl_sata_json(self) -> None:
+        sata_json = json.dumps(
+            {
+                "device": {"name": "/dev/sda"},
+                "model_name": "NT-1TB 2242",
+                "smart_status": {"passed": True},
+                "ata_smart_attributes": {
+                    "table": [
+                        {"id": 5, "value": 100, "raw": {"value": 2}},
+                        {"id": 9, "value": 100, "raw": {"value": 1420}},
+                        {"id": 194, "value": 60, "raw": {"value": (55 << 16) | 38}},
+                        {"id": 231, "value": 97, "raw": {"value": 3}},
+                    ]
+                },
+            }
+        )
+        parsed = scanner._parse_smartctl_json(sata_json)
+        self.assertTrue(parsed["available"])
+        self.assertEqual(parsed["temp_c"], 38)
+        self.assertEqual(parsed["wear_pct"], 3)
+        self.assertEqual(parsed["power_on_hours"], 1420)
+        self.assertEqual(parsed["media_errors"], 2)
+
+    def test_check_boot_and_snapshots_parses_snapper_json(self) -> None:
+        snapper_json = json.dumps(
+            {
+                "root": [
+                    {"number": 0, "date": "", "description": "current"},
+                    {"number": 12, "date": "2026-12-10 11:00:00", "description": "before update"},
+                    {"number": 13, "date": "2026-12-11 18:00:00", "description": "omarchy 4.6.1"},
+                ]
+            }
+        )
+        with mock.patch.object(scanner.shutil, "which", return_value="/usr/bin/snapper"), mock.patch.object(
+            scanner, "_run", return_value=(0, snapper_json, "")
+        ):
+            _, snaps = scanner._check_boot_and_snapshots(use_helper=False)
+        self.assertTrue(snaps["available"])
+        self.assertEqual(snaps["count"], 2)
+        self.assertEqual(snaps["latest_date"], "2026-12-11 18:00:00")
+        self.assertEqual(snaps["latest_desc"], "omarchy 4.6.1")
+
 
 if __name__ == "__main__":
     unittest.main()

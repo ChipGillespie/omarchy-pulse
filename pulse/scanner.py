@@ -24,6 +24,7 @@ FIM_BASELINE_FILE = STATE_DIR / "fim_baseline.json"
 HISTORY_FILE = STATE_DIR / "history.jsonl"
 BASELINE_FILE = STATE_DIR / "baseline.json"
 HELPER_BIN = Path("/usr/local/libexec/omarchy-pulse-helper")
+CLAMAV_STALE_DAYS = 14
 
 SAFE_USER_CACHE_NAMES: frozenset[str] = frozenset(
     {
@@ -1323,9 +1324,14 @@ def check_malware_and_integrity(
         else []
     )
     db_updated = "Not initialized"
+    db_age_days: int | None = None
     if db_files:
         newest_mtime = max(f.stat().st_mtime for f in db_files)
         db_updated = dt.datetime.fromtimestamp(newest_mtime).strftime("%Y-%m-%d %H:%M")
+        db_age_days = max(0, int((time.time() - newest_mtime) // 86400))
+    db_stale = bool(
+        clamav_installed and (not db_files or (db_age_days is not None and db_age_days > CLAMAV_STALE_DAYS))
+    )
 
     clam_daemon_running = False
     if clamav_installed:
@@ -1348,6 +1354,7 @@ def check_malware_and_integrity(
         + len(integrity_issues)
         + clam_infected
         + fim_status["changes_count"]
+        + (1 if db_stale else 0)
     )
 
     return {
@@ -1367,6 +1374,8 @@ def check_malware_and_integrity(
             "installed": clamav_installed,
             "db_ready": len(db_files) > 0,
             "db_updated": db_updated,
+            "db_age_days": db_age_days,
+            "db_stale": db_stale,
             "daemon_running": clam_daemon_running,
             "last_scan": last_clam_scan,
         },
@@ -1454,6 +1463,223 @@ def run_clamav_scan() -> dict[str, Any]:
     }
 
 
+def _parse_smartctl_json(raw_json: str) -> dict[str, Any]:
+    """Parse smartctl -j -H -A JSON output for both NVMe and SATA/ATA SSDs."""
+    data = json.loads(raw_json)
+    dev_info = data.get("device") or {}
+    device_name = str(dev_info.get("name", ""))
+    model = str(data.get("model_name") or data.get("scsi_model_name") or "SSD")
+    passed = (data.get("smart_status") or {}).get("passed")
+
+    temp_c: int | None = None
+    wear_pct: int | None = None
+    power_on_hours: int | None = None
+    media_errors: int = 0
+
+    if isinstance(data.get("temperature"), dict) and data["temperature"].get("current") is not None:
+        temp_c = int(data["temperature"]["current"])
+    if isinstance(data.get("power_on_time"), dict) and data["power_on_time"].get("hours") is not None:
+        power_on_hours = int(data["power_on_time"]["hours"])
+
+    # NVMe log
+    nvme_log = data.get("nvme_smart_health_information_log")
+    if isinstance(nvme_log, dict):
+        if nvme_log.get("percentage_used") is not None:
+            wear_pct = int(nvme_log["percentage_used"])
+        if temp_c is None and nvme_log.get("temperature") is not None:
+            temp_c = int(nvme_log["temperature"])
+        if power_on_hours is None and nvme_log.get("power_on_hours") is not None:
+            power_on_hours = int(nvme_log["power_on_hours"])
+        media_errors = int(nvme_log.get("media_errors", 0) or 0)
+
+    # SATA / ATA attributes
+    ata_table = (data.get("ata_smart_attributes") or {}).get("table")
+    if isinstance(ata_table, list):
+        by_id = {int(row.get("id", -1)): row for row in ata_table if isinstance(row, dict)}
+        if temp_c is None:
+            for tid in (194, 190):
+                if tid in by_id:
+                    raw_val = (by_id[tid].get("raw") or {}).get("value")
+                    if isinstance(raw_val, int):
+                        # Some SATA drives pack min/max in upper bytes; lowest byte is current temp
+                        temp_c = raw_val & 0xFF if raw_val > 200 else raw_val
+                        break
+        if power_on_hours is None and 9 in by_id:
+            raw_poh = (by_id[9].get("raw") or {}).get("value")
+            if isinstance(raw_poh, int):
+                power_on_hours = raw_poh
+        if wear_pct is None:
+            # ID 202 = Percent Lifetime Used; IDs 231/233/177 = Remaining Life (100 - value)
+            if 202 in by_id:
+                raw_w = (by_id[202].get("raw") or {}).get("value")
+                if isinstance(raw_w, int) and 0 <= raw_w <= 100:
+                    wear_pct = raw_w
+            else:
+                for lid in (231, 233, 177):
+                    if lid in by_id:
+                        norm_v = by_id[lid].get("value")
+                        if isinstance(norm_v, int) and 0 <= norm_v <= 100:
+                            wear_pct = max(0, 100 - norm_v)
+                            break
+        for eid in (5, 197, 198):
+            if eid in by_id:
+                raw_e = (by_id[eid].get("raw") or {}).get("value")
+                if isinstance(raw_e, int) and raw_e > 0:
+                    media_errors += raw_e
+
+    status = "PASSED" if passed is True else ("FAILED" if passed is False else "Unknown")
+    return {
+        "available": True,
+        "status": status,
+        "device": device_name,
+        "model": model,
+        "passed": passed,
+        "temp_c": temp_c,
+        "wear_pct": wear_pct,
+        "power_on_hours": power_on_hours,
+        "media_errors": media_errors,
+        "hint": "",
+    }
+
+
+def _check_smart_health(use_helper: bool) -> dict[str, Any]:
+    """Query SSD/NVMe SMART wear and temperature via scoped helper (zero background overhead)."""
+    device = ""
+    model = ""
+    transport = ""
+    rc_blk, out_blk, _ = _run(["lsblk", "-dn", "-o", "NAME,TYPE,TRAN,MODEL"], timeout=4)
+    if rc_blk == 0 and out_blk.strip():
+        for line in out_blk.splitlines():
+            parts = line.split(None, 3)
+            if len(parts) >= 2 and parts[1] == "disk" and not parts[0].startswith("zram"):
+                device = f"/dev/{parts[0]}"
+                transport = parts[2] if len(parts) >= 3 else ""
+                model = parts[3].strip() if len(parts) >= 4 else parts[0]
+                break
+
+    base: dict[str, Any] = {
+        "available": False,
+        "status": "Unavailable",
+        "device": device,
+        "model": model or "Primary Disk",
+        "transport": transport,
+        "passed": None,
+        "temp_c": None,
+        "wear_pct": None,
+        "power_on_hours": None,
+        "media_errors": 0,
+        "hint": "",
+    }
+
+    if not shutil.which("smartctl"):
+        base["status"] = "smartmontools Not Installed"
+        base["hint"] = "Install smartmontools (sudo pacman -S smartmontools) to inspect SSD wear & temperature."
+        return base
+
+    if not use_helper:
+        base["status"] = "Helper Required"
+        base["hint"] = "Authorize root helper to read SMART health attributes."
+        return base
+
+    rc_sm, out_sm, err_sm = _run(["sudo", "-n", str(HELPER_BIN), "smart-health"], timeout=8)
+    if rc_sm == 0 and out_sm.strip().startswith("{"):
+        try:
+            parsed = _parse_smartctl_json(out_sm)
+            if not parsed["model"] and model:
+                parsed["model"] = model
+            parsed["transport"] = transport
+            return parsed
+        except Exception:
+            pass
+
+    err_low = f"{err_sm}\n{out_sm}".lower()
+    if "password is required" in err_low or "not allowed" in err_low:
+        base["status"] = "Update Helper Rule"
+        base["hint"] = "Re-run omarchy-pulse-setup-sudoers to enable smart-health."
+    elif "smartmontools" in err_low:
+        base["status"] = "smartmontools Not Installed"
+        base["hint"] = "Install smartmontools (sudo pacman -S smartmontools)."
+    else:
+        base["status"] = "SMART Read Failed"
+        base["hint"] = (err_sm or "Could not query SMART attributes").strip().splitlines()[-1]
+    return base
+
+
+def _check_boot_and_snapshots(use_helper: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Inspect /boot partition capacity and Btrfs Snapper / Limine snapshot inventory."""
+    boot_path = Path("/boot")
+    boot_mounted = os.path.ismount("/boot")
+    boot_disk: dict[str, Any] = {
+        "mounted": boot_mounted,
+        "total_bytes": 0,
+        "used_bytes": 0,
+        "free_bytes": 0,
+        "total_human": "N/A",
+        "used_human": "N/A",
+        "free_human": "N/A",
+        "percent": 0.0,
+    }
+    if boot_path.is_dir():
+        try:
+            bu = shutil.disk_usage("/boot")
+            bpct = round((bu.used / bu.total) * 100.0, 1) if bu.total else 0.0
+            boot_disk = {
+                "mounted": boot_mounted,
+                "total_bytes": bu.total,
+                "used_bytes": bu.used,
+                "free_bytes": bu.free,
+                "total_human": _human_bytes(bu.total),
+                "used_human": _human_bytes(bu.used),
+                "free_human": _human_bytes(bu.free),
+                "percent": bpct,
+            }
+        except Exception:
+            pass
+
+    limine_sync = bool(shutil.which("limine-snapper-sync"))
+    snapshots: dict[str, Any] = {
+        "available": False,
+        "count": 0,
+        "latest_date": "",
+        "latest_desc": "",
+        "limine_sync_installed": limine_sync,
+        "status": "Snapper Not Configured",
+    }
+
+    if shutil.which("snapper"):
+        raw_out = ""
+        if use_helper:
+            rc_sn, out_sn, _ = _run(["sudo", "-n", str(HELPER_BIN), "snapper-list"], timeout=6)
+            if rc_sn == 0 and out_sn.strip():
+                raw_out = out_sn
+        if not raw_out:
+            rc_sn, out_sn, _ = _run(["snapper", "--jsonout", "-c", "root", "list"], timeout=6)
+            if rc_sn == 0 and out_sn.strip():
+                raw_out = out_sn
+
+        if raw_out.strip().startswith("{"):
+            try:
+                sdata = json.loads(raw_out)
+                rows = sdata.get("root") or []
+                # Exclude snapshot #0 (current live subvolume)
+                real_snaps = [r for r in rows if int(r.get("number", 0) or 0) > 0]
+                latest = real_snaps[-1] if real_snaps else None
+                snapshots = {
+                    "available": True,
+                    "count": len(real_snaps),
+                    "latest_date": str(latest.get("date", "")) if latest else "",
+                    "latest_desc": str(latest.get("description", "")) if latest else "",
+                    "limine_sync_installed": limine_sync,
+                    "status": f"{len(real_snaps)} Snapshot(s)" + (" • Limine Sync" if limine_sync else ""),
+                }
+            except Exception:
+                pass
+        elif Path("/etc/snapper/configs/root").is_file():
+            snapshots["status"] = "Configured (update helper to list)"
+
+    return boot_disk, snapshots
+
+
 def check_cleanup_and_storage(use_helper: bool) -> dict[str, Any]:
     """Inspect reclaimable package caches, user caches, Trash, coredumps, journals, orphans, and Btrfs health."""
     home = Path.home()
@@ -1476,10 +1702,12 @@ def check_cleanup_and_storage(use_helper: bool) -> dict[str, Any]:
                 except Exception:
                     pass
 
-    # 2. AUR cache (~/.cache/yay + ~/.cache/paru)
+    # 2. AUR cache (~/.cache/yay + ~/.cache/paru) & mise cache (~/.cache/mise)
     yay_cache_bytes = _dir_size_bytes(home / ".cache/yay") + _dir_size_bytes(
         home / ".cache/paru"
     )
+    mise_cache_bytes = _dir_size_bytes(home / ".cache/mise")
+    mise_installed = bool(shutil.which("mise"))
 
     # 3. User ~/.cache breakdown & safe-to-clean caches
     cache_root = home / ".cache"
@@ -1570,8 +1798,15 @@ def check_cleanup_and_storage(use_helper: bool) -> dict[str, Any]:
             )
     home_breakdown.sort(key=lambda x: x["bytes"], reverse=True)
 
+    smart_health = _check_smart_health(use_helper)
+    boot_disk, snapshots = _check_boot_and_snapshots(use_helper)
+
     reclaimable_total = (
-        paccache_reclaim_bytes + safe_user_cache_bytes + trash_bytes + coredump_bytes
+        paccache_reclaim_bytes
+        + safe_user_cache_bytes
+        + mise_cache_bytes
+        + trash_bytes
+        + coredump_bytes
     )
 
     return {
@@ -1588,6 +1823,9 @@ def check_cleanup_and_storage(use_helper: bool) -> dict[str, Any]:
             "btrfs_status": btrfs_status,
             "btrfs_errors": btrfs_errors,
         },
+        "boot_disk": boot_disk,
+        "snapshots": snapshots,
+        "smart": smart_health,
         "cleanup": {
             "paccache_total_bytes": paccache_total_bytes,
             "paccache_total_human": _human_bytes(paccache_total_bytes),
@@ -1595,6 +1833,9 @@ def check_cleanup_and_storage(use_helper: bool) -> dict[str, Any]:
             "paccache_reclaim_human": _human_bytes(paccache_reclaim_bytes),
             "yay_cache_bytes": yay_cache_bytes,
             "yay_cache_human": _human_bytes(yay_cache_bytes),
+            "mise_cache_bytes": mise_cache_bytes,
+            "mise_cache_human": _human_bytes(mise_cache_bytes),
+            "mise_installed": mise_installed,
             "user_cache_total_bytes": user_cache_total_bytes,
             "user_cache_total_human": _human_bytes(user_cache_total_bytes),
             "safe_user_cache_bytes": safe_user_cache_bytes,
@@ -1688,10 +1929,22 @@ def compute_health_score(
         if not threats.get("package_integrity", {}).get("healthy", True):
             score -= 20
             findings.append("Core system package integrity check reported missing/altered files.")
-        clam_inf = int(((threats.get("clamav") or {}).get("last_scan") or {}).get("infected_count", 0) or 0)
+        clam_info = threats.get("clamav") or {}
+        clam_inf = int((clam_info.get("last_scan") or {}).get("infected_count", 0) or 0)
         if clam_inf > 0:
             score -= 40
             findings.append(f"ClamAV reported {clam_inf} infected file(s) in last deep scan!")
+        if clam_info.get("installed") and clam_info.get("db_stale"):
+            age = clam_info.get("db_age_days")
+            score -= 3
+            if age is not None:
+                findings.append(
+                    f"ClamAV virus signatures are {age} days old (update DB in Threat Scan)."
+                )
+            else:
+                findings.append(
+                    "ClamAV virus signature database is not initialized (update DB in Threat Scan)."
+                )
         if threats.get("pacnew_count", 0) > 0:
             score -= 3
             findings.append(
@@ -1710,6 +1963,27 @@ def compute_health_score(
     if storage["disk"]["btrfs_errors"] > 0:
         score -= 30
         findings.append("Btrfs device errors reported on root volume.")
+
+    boot_disk = storage.get("boot_disk") or {}
+    if boot_disk.get("mounted") and float(boot_disk.get("percent", 0) or 0) >= 85:
+        score -= 10
+        findings.append(
+            f"/boot partition is {boot_disk['percent']}% full (prune old kernels/snapshots before upgrading)."
+        )
+
+    smart = storage.get("smart") or {}
+    if smart.get("available"):
+        if smart.get("passed") is False:
+            score -= 35
+            findings.append("SSD/NVMe SMART overall health check FAILED!")
+        wear = smart.get("wear_pct")
+        if isinstance(wear, (int, float)) and wear >= 90:
+            score -= 15
+            findings.append(f"SSD wear level is high ({int(wear)}% life used).")
+        temp = smart.get("temp_c")
+        if isinstance(temp, (int, float)) and temp >= 70:
+            score -= 10
+            findings.append(f"SSD temperature is elevated ({int(temp)}°C).")
 
     score = max(0, min(100, score))
     if score >= 90:
@@ -1787,7 +2061,9 @@ def get_latest_or_scan() -> dict[str, Any]:
             data = json.loads(REPORT_FILE.read_text(encoding="utf-8"))
             if (
                 "fim" in data.get("threats", {})
-                and "user_cache_breakdown" in data.get("storage", {}).get("cleanup", {})
+                and "smart" in data.get("storage", {})
+                and "mise_cache_bytes" in data.get("storage", {}).get("cleanup", {})
+                and "db_stale" in data.get("threats", {}).get("clamav", {})
             ):
                 data["helper_active"] = helper_available()
                 return data

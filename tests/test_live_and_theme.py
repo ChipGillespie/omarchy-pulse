@@ -42,6 +42,20 @@ class TestLiveAndTheme(unittest.TestCase):
         if len(procs) >= 2:
             self.assertGreaterEqual(procs[0]["rss_bytes"], procs[1]["rss_bytes"])
 
+        # Verify ascending/descending sorting across all clickable column keys
+        for key in ("pid", "name", "user", "state", "threads", "cpu", "mem", "rss"):
+            m_asc = live.get_live_metrics(sort_by=key, sort_dir="asc")
+            self.assertEqual(m_asc["sort_by"], key)
+            self.assertEqual(m_asc["sort_dir"], "asc")
+            m_desc = live.get_live_metrics(sort_by=key, sort_dir="desc")
+            self.assertEqual(m_desc["sort_by"], key)
+            self.assertEqual(m_desc["sort_dir"], "desc")
+
+        # Invalid sort key falls back safely to cpu/desc
+        m_bad = live.get_live_metrics(sort_by="invalid_col", sort_dir="sideways")
+        self.assertEqual(m_bad["sort_by"], "cpu")
+        self.assertEqual(m_bad["sort_dir"], "desc")
+
     def test_theme_loads_toml_and_caches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             p_colors = Path(tmp) / "colors.toml"

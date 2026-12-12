@@ -55,6 +55,14 @@ class TestPulseServer(unittest.TestCase):
         data = json.loads(body)
         self.assertTrue(data["ok"])
         self.assertIn("theme_mtime", data)
+        self.assertIn("code_mtime", data)
+        self.assertIn("pid", data)
+
+        status_live, _, body_live = self._req("GET", "/api/live?sort=threads&dir=asc")
+        self.assertEqual(status_live, 200)
+        ldata = json.loads(body_live)
+        self.assertEqual(ldata["sort_by"], "threads")
+        self.assertEqual(ldata["sort_dir"], "asc")
 
         status_t, _, body_t = self._req("GET", "/api/theme")
         self.assertEqual(status_t, 200)
@@ -125,6 +133,16 @@ class TestPulseServer(unittest.TestCase):
             )
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["message"], "done")
+
+    def test_post_scan_returns_history_for_sparkline(self) -> None:
+        with mock.patch.object(server, "run_full_scan", return_value={"health_score": 95}), mock.patch.object(
+            server, "_load_history", return_value=[{"timestamp": "2026-12-11T18:00:00", "score": 95}]
+        ), mock.patch.object(server, "get_fastfetch_profile", return_value={"os": "Omarchy"}):
+            status, _, body = self._req("POST", "/api/scan", body=b"{}")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertTrue(data["ok"])
+        self.assertEqual(len(data["history"]), 1)
 
 
 if __name__ == "__main__":
